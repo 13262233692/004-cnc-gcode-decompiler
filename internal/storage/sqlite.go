@@ -2,8 +2,10 @@ package storage
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"cnc-gcode-decompiler/internal/ast"
@@ -11,14 +13,179 @@ import (
 	_ "modernc.org/sqlite"
 )
 
+type WriteStats struct {
+	Queued        uint64
+	Inserted      uint64
+	Flushed       uint64
+	BusyRetries   uint64
+	AvgBatchSize  float64
+	PeakQueueLen  int
+}
+
+type nodeRingBuffer struct {
+	buf     []*ast.Node
+	cap     int
+	mask    int
+	r       int
+	w       int
+	full    bool
+	mu      sync.Mutex
+	notFull *sync.Cond
+	notEmpty *sync.Cond
+	closed  bool
+}
+
+func newNodeRingBuffer(capacity int) *nodeRingBuffer {
+	if capacity <= 0 {
+		capacity = 65536
+	}
+	c := 1
+	for c < capacity {
+		c <<= 1
+	}
+	rb := &nodeRingBuffer{
+		buf:  make([]*ast.Node, c),
+		cap:  c,
+		mask: c - 1,
+	}
+	rb.notFull = sync.NewCond(&rb.mu)
+	rb.notEmpty = sync.NewCond(&rb.mu)
+	return rb
+}
+
+func (rb *nodeRingBuffer) Push(n *ast.Node) error {
+	rb.mu.Lock()
+	defer rb.mu.Unlock()
+
+	for rb.full && !rb.closed {
+		rb.notFull.Wait()
+	}
+	if rb.closed {
+		return errors.New("ring buffer is closed")
+	}
+
+	rb.buf[rb.w] = n
+	rb.w = (rb.w + 1) & rb.mask
+	if rb.w == rb.r {
+		rb.full = true
+	}
+	rb.notEmpty.Signal()
+	return nil
+}
+
+func (rb *nodeRingBuffer) PopBatch(dst []*ast.Node, max int, waitTimeout time.Duration) (int, bool) {
+	rb.mu.Lock()
+	defer rb.mu.Unlock()
+
+	empty := rb.r == rb.w && !rb.full
+	if empty && !rb.closed {
+		if waitTimeout == 0 {
+			return 0, true
+		}
+		timer := time.AfterFunc(waitTimeout, func() {
+			rb.mu.Lock()
+			rb.notEmpty.Broadcast()
+			rb.mu.Unlock()
+		})
+		for empty && !rb.closed {
+			rb.notEmpty.Wait()
+			empty = rb.r == rb.w && !rb.full
+			if !timer.Stop() {
+				break
+			}
+		}
+		timer.Stop()
+	}
+
+	empty = rb.r == rb.w && !rb.full
+	if empty {
+		return 0, rb.closed
+	}
+
+	n := 0
+	if max > cap(dst) {
+		max = cap(dst)
+	}
+	for n < max {
+		if rb.r == rb.w && !rb.full {
+			break
+		}
+		dst[n] = rb.buf[rb.r]
+		rb.buf[rb.r] = nil
+		rb.r = (rb.r + 1) & rb.mask
+		rb.full = false
+		n++
+	}
+
+	if n > 0 {
+		rb.notFull.Broadcast()
+	}
+	return n, rb.closed && (rb.r == rb.w && !rb.full)
+}
+
+func (rb *nodeRingBuffer) Close() {
+	rb.mu.Lock()
+	rb.closed = true
+	rb.notEmpty.Broadcast()
+	rb.notFull.Broadcast()
+	rb.mu.Unlock()
+}
+
+func (rb *nodeRingBuffer) Len() int {
+	rb.mu.Lock()
+	defer rb.mu.Unlock()
+	if rb.full {
+		return rb.cap
+	}
+	if rb.w >= rb.r {
+		return rb.w - rb.r
+	}
+	return rb.cap - rb.r + rb.w
+}
+
 type SQLiteStore struct {
-	db   *sql.DB
-	path string
-	mu   sync.Mutex
+	db       *sql.DB
+	path     string
+	rb       *nodeRingBuffer
+	batchBuf []*ast.Node
+
+	started    atomic.Bool
+	shutdownCh chan struct{}
+	writerDone chan struct{}
+	writeErr   atomic.Value
+
+	stats   WriteStats
+	totalBatchSum uint64
+	statsMu sync.Mutex
+
+	batchSize    int
+	flushTimeout time.Duration
+	peakQueueLen int
+	peakMu       sync.Mutex
 }
 
 func NewSQLiteStore(dbPath string) (*SQLiteStore, error) {
-	db, err := sql.Open("sqlite", dbPath)
+	return NewSQLiteStoreWithConfig(dbPath, 0, 0, 0)
+}
+
+func NewSQLiteStoreWithConfig(dbPath string, batchSize int, ringCap int, flushTimeout time.Duration) (*SQLiteStore, error) {
+	if batchSize <= 0 {
+		batchSize = 8192
+	}
+	if ringCap <= 0 {
+		ringCap = 65536
+	}
+	if flushTimeout <= 0 {
+		flushTimeout = 200 * time.Millisecond
+	}
+
+	db, err := sql.Open("sqlite", dbPath+
+		"?_pragma=journal_mode(WAL)"+
+		"&_pragma=synchronous(NORMAL)"+
+		"&_pragma=busy_timeout(30000)"+
+		"&_pragma=cache_size(-64000)"+
+		"&_pragma=temp_store(MEMORY)"+
+		"&_pragma=mmap_size(1073741824)")
 	if err != nil {
 		return nil, fmt.Errorf("failed to open database: %w", err)
 	}
@@ -28,11 +195,22 @@ func NewSQLiteStore(dbPath string) (*SQLiteStore, error) {
 	db.SetConnMaxLifetime(0)
 
 	store := &SQLiteStore{
-		db:   db,
-		path: dbPath,
+		db:           db,
+		path:         dbPath,
+		rb:           newNodeRingBuffer(ringCap),
+		batchBuf:     make([]*ast.Node, batchSize),
+		shutdownCh:   make(chan struct{}),
+		writerDone:   make(chan struct{}),
+		batchSize:    batchSize,
+		flushTimeout: flushTimeout,
 	}
 
 	if err := store.initSchema(); err != nil {
+		db.Close()
+		return nil, err
+	}
+
+	if err := store.startWriter(); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -75,13 +253,391 @@ func (s *SQLiteStore) initSchema() error {
 		value TEXT
 	);
 	`
+	var err error
+	for retries := 0; retries < 5; retries++ {
+		_, err = s.db.Exec(schema)
+		if err == nil {
+			return nil
+		}
+		if !isBusyError(err) {
+			return err
+		}
+		s.statsMu.Lock()
+		s.stats.BusyRetries++
+		s.statsMu.Unlock()
+		time.Sleep(time.Duration(retries+1) * 50 * time.Millisecond)
+	}
+	return fmt.Errorf("init schema failed after retries: %w", err)
+}
 
-	_, err := s.db.Exec(schema)
-	return err
+func isBusyError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return containsAny(msg, []string{"BUSY", "locked", "is locked"})
+}
+
+func containsAny(s string, substrs []string) bool {
+	for _, sub := range substrs {
+		if len(sub) <= len(s) {
+			for i := 0; i+len(sub) <= len(s); i++ {
+				match := true
+				for j := 0; j < len(sub); j++ {
+					a := s[i+j]
+					b := sub[j]
+					if a >= 'A' && a <= 'Z' {
+						a += 32
+					}
+					if b >= 'A' && b <= 'Z' {
+						b += 32
+					}
+					if a != b {
+						match = false
+						break
+					}
+				}
+				if match {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func (s *SQLiteStore) startWriter() error {
+	if !s.started.CompareAndSwap(false, true) {
+		return errors.New("writer already started")
+	}
+	go s.writerLoop()
+	return nil
+}
+
+func (s *SQLiteStore) writerLoop() {
+	defer close(s.writerDone)
+
+	const insertSQL = `
+		INSERT INTO gcode_nodes (
+			id, line_number, motion_type,
+			pose_x, pose_y, pose_z, pose_a, pose_b, pose_c,
+			arc_i, arc_j, arc_k, arc_r,
+			feed_rate, tool_id, spindle_speed, coolant,
+			comment, raw_line, timestamp, chunk_index
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`
+
+	beginTx := func() (*sql.Tx, *sql.Stmt, error) {
+		for retries := 0; retries < 10; retries++ {
+			tx, err := s.db.Begin()
+			if err != nil {
+				if isBusyError(err) {
+					s.statsMu.Lock()
+					s.stats.BusyRetries++
+					s.statsMu.Unlock()
+					time.Sleep(time.Duration(retries+1) * 50 * time.Millisecond)
+					continue
+				}
+				return nil, nil, err
+			}
+			stmt, err := tx.Prepare(insertSQL)
+			if err != nil {
+				tx.Rollback()
+				if isBusyError(err) {
+					s.statsMu.Lock()
+					s.stats.BusyRetries++
+					s.statsMu.Unlock()
+					time.Sleep(time.Duration(retries+1) * 50 * time.Millisecond)
+					continue
+				}
+				return nil, nil, err
+			}
+			return tx, stmt, nil
+		}
+		return nil, nil, errors.New("failed to begin transaction after retries")
+	}
+
+	commitTx := func(tx *sql.Tx, stmt *sql.Stmt, n int) error {
+		if stmt != nil {
+			stmt.Close()
+		}
+		for retries := 0; retries < 10; retries++ {
+			err := tx.Commit()
+			if err == nil {
+				s.statsMu.Lock()
+				s.stats.Flushed++
+				if n > 0 {
+					s.totalBatchSum += uint64(n)
+					s.stats.AvgBatchSize = float64(s.totalBatchSum) / float64(s.stats.Flushed)
+				}
+				s.statsMu.Unlock()
+				return nil
+			}
+			if isBusyError(err) {
+				s.statsMu.Lock()
+				s.stats.BusyRetries++
+				s.statsMu.Unlock()
+				time.Sleep(time.Duration(retries+1) * 100 * time.Millisecond)
+				continue
+			}
+			return err
+		}
+		return errors.New("failed to commit transaction after retries")
+	}
+
+	var tx *sql.Tx
+	var stmt *sql.Stmt
+	var inTx int
+	var firstErr error
+
+	openTx := func() {
+		if tx == nil {
+			var err error
+			tx, stmt, err = beginTx()
+			if err != nil {
+				if firstErr == nil {
+					firstErr = err
+				}
+			}
+			inTx = 0
+		}
+	}
+
+	closeTx := func() {
+		if tx != nil {
+			if err := commitTx(tx, stmt, inTx); err != nil {
+				if firstErr == nil {
+					firstErr = err
+				}
+			}
+			tx = nil
+			stmt = nil
+			inTx = 0
+		}
+	}
+
+	defer closeTx()
+
+	writeNode := func(node *ast.Node) error {
+		if tx == nil {
+			openTx()
+			if tx == nil {
+				return firstErr
+			}
+		}
+
+		var toolID interface{}
+		var spindleSpeed interface{}
+		var coolant interface{}
+		if node.ToolChange != nil {
+			toolID = node.ToolChange.ToolID
+			if node.ToolChange.SpindleSpeed != 0 {
+				spindleSpeed = node.ToolChange.SpindleSpeed
+			}
+			if node.ToolChange.Coolant != "" {
+				coolant = node.ToolChange.Coolant
+			}
+		}
+
+		for retries := 0; retries < 5; retries++ {
+			_, err := stmt.Exec(
+				node.ID,
+				node.LineNumber,
+				node.MotionType.String(),
+				node.Pose.X,
+				node.Pose.Y,
+				node.Pose.Z,
+				node.Pose.A,
+				node.Pose.B,
+				node.Pose.C,
+				node.ArcParams.I,
+				node.ArcParams.J,
+				node.ArcParams.K,
+				node.ArcParams.R,
+				node.FeedRate,
+				toolID,
+				spindleSpeed,
+				coolant,
+				node.Comment,
+				node.RawLine,
+				node.Timestamp.Format(time.RFC3339Nano),
+				node.ChunkIndex,
+			)
+			if err == nil {
+				inTx++
+				s.statsMu.Lock()
+				s.stats.Inserted++
+				s.statsMu.Unlock()
+				return nil
+			}
+			if isBusyError(err) {
+				s.statsMu.Lock()
+				s.stats.BusyRetries++
+				s.statsMu.Unlock()
+				time.Sleep(time.Duration(retries+1) * 20 * time.Millisecond)
+				continue
+			}
+			return err
+		}
+		return errors.New("stmt.Exec failed after retries")
+	}
+
+	flushTimer := time.NewTimer(s.flushTimeout)
+	defer flushTimer.Stop()
+	resetTimer := func() {
+		if !flushTimer.Stop() {
+			select {
+			case <-flushTimer.C:
+			default:
+			}
+		}
+		flushTimer.Reset(s.flushTimeout)
+	}
+
+	for {
+		curLen := s.rb.Len()
+		s.peakMu.Lock()
+		if curLen > s.peakQueueLen {
+			s.peakQueueLen = curLen
+		}
+		s.peakMu.Unlock()
+
+		n, drained := s.rb.PopBatch(s.batchBuf, s.batchSize, s.flushTimeout)
+
+		if n > 0 {
+			for i := 0; i < n; i++ {
+				node := s.batchBuf[i]
+				s.batchBuf[i] = nil
+				if err := writeNode(node); err != nil {
+					if firstErr == nil {
+						firstErr = err
+					}
+				}
+			}
+
+			if inTx >= s.batchSize {
+				closeTx()
+			}
+			resetTimer()
+		}
+
+		select {
+		case <-flushTimer.C:
+			if inTx > 0 {
+				closeTx()
+			}
+			flushTimer.Reset(s.flushTimeout)
+		default:
+		}
+
+		if drained {
+			if inTx > 0 {
+				closeTx()
+			}
+			if firstErr != nil {
+				s.writeErr.Store(firstErr)
+			}
+			return
+		}
+
+		select {
+		case <-s.shutdownCh:
+			for {
+				m, _ := s.rb.PopBatch(s.batchBuf, s.batchSize, 0)
+				if m == 0 {
+					break
+				}
+				for i := 0; i < m; i++ {
+					node := s.batchBuf[i]
+					s.batchBuf[i] = nil
+					if err := writeNode(node); err != nil {
+						if firstErr == nil {
+							firstErr = err
+						}
+					}
+				}
+			}
+			if inTx > 0 {
+				closeTx()
+			}
+			if firstErr != nil {
+				s.writeErr.Store(firstErr)
+			}
+			return
+		default:
+		}
+	}
+}
+
+func (s *SQLiteStore) AsyncInsert(node *ast.Node) error {
+	if node == nil {
+		return errors.New("nil node")
+	}
+	if !s.started.Load() {
+		return errors.New("writer not started")
+	}
+	if v := s.writeErr.Load(); v != nil {
+		return v.(error)
+	}
+	s.statsMu.Lock()
+	s.stats.Queued++
+	s.statsMu.Unlock()
+	return s.rb.Push(node)
+}
+
+func (s *SQLiteStore) Drain() (WriteStats, error) {
+	if !s.started.Load() {
+		return WriteStats{}, errors.New("writer not started")
+	}
+
+	s.rb.Close()
+
+	select {
+	case <-s.writerDone:
+	case <-time.After(5 * time.Minute):
+		return s.Stats(), errors.New("writer drain timeout (5min)")
+	}
+
+	s.peakMu.Lock()
+	s.statsMu.Lock()
+	s.stats.PeakQueueLen = s.peakQueueLen
+	s.statsMu.Unlock()
+	s.peakMu.Unlock()
+
+	if v := s.writeErr.Load(); v != nil {
+		return s.Stats(), v.(error)
+	}
+	return s.Stats(), nil
+}
+
+func (s *SQLiteStore) Stats() WriteStats {
+	s.statsMu.Lock()
+	defer s.statsMu.Unlock()
+	s.peakMu.Lock()
+	defer s.peakMu.Unlock()
+	cp := s.stats
+	cp.PeakQueueLen = s.peakQueueLen
+	return cp
 }
 
 func (s *SQLiteStore) Close() error {
-	return s.db.Close()
+	if s.started.Load() {
+		select {
+		case <-s.shutdownCh:
+		default:
+			close(s.shutdownCh)
+		}
+		select {
+		case <-s.writerDone:
+		case <-time.After(2 * time.Minute):
+		}
+	}
+	if s.db != nil {
+		if _, err := s.db.Exec("PRAGMA wal_checkpoint(TRUNCATE)"); err == nil {
+		}
+		return s.db.Close()
+	}
+	return nil
 }
 
 func (s *SQLiteStore) Path() string {
@@ -89,170 +645,32 @@ func (s *SQLiteStore) Path() string {
 }
 
 func (s *SQLiteStore) InsertNode(node *ast.Node) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	var toolID sql.NullInt64
-	var spindleSpeed sql.NullFloat64
-	var coolant sql.NullString
-
-	if node.ToolChange != nil {
-		toolID = sql.NullInt64{Int64: int64(node.ToolChange.ToolID), Valid: true}
-		spindleSpeed = sql.NullFloat64{Float64: node.ToolChange.SpindleSpeed, Valid: node.ToolChange.SpindleSpeed != 0}
-		if node.ToolChange.Coolant != "" {
-			coolant = sql.NullString{String: node.ToolChange.Coolant, Valid: true}
-		}
-	}
-
-	_, err := s.db.Exec(`
-		INSERT INTO gcode_nodes (
-			id, line_number, motion_type,
-			pose_x, pose_y, pose_z, pose_a, pose_b, pose_c,
-			arc_i, arc_j, arc_k, arc_r,
-			feed_rate, tool_id, spindle_speed, coolant,
-			comment, raw_line, timestamp, chunk_index
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`,
-		node.ID,
-		node.LineNumber,
-		node.MotionType.String(),
-		node.Pose.X,
-		node.Pose.Y,
-		node.Pose.Z,
-		node.Pose.A,
-		node.Pose.B,
-		node.Pose.C,
-		node.ArcParams.I,
-		node.ArcParams.J,
-		node.ArcParams.K,
-		node.ArcParams.R,
-		node.FeedRate,
-		toolID,
-		spindleSpeed,
-		coolant,
-		node.Comment,
-		node.RawLine,
-		node.Timestamp.Format(time.RFC3339Nano),
-		node.ChunkIndex,
-	)
-
-	return err
+	return s.AsyncInsert(node)
 }
 
 type BatchInserter struct {
-	store    *SQLiteStore
-	tx       *sql.Tx
-	stmt     *sql.Stmt
-	count    int
-	batchSize int
+	store *SQLiteStore
 }
 
-func (s *SQLiteStore) NewBatchInserter(batchSize int) (*BatchInserter, error) {
-	if batchSize <= 0 {
-		batchSize = 5000
-	}
-
-	tx, err := s.db.Begin()
-	if err != nil {
-		return nil, err
-	}
-
-	stmt, err := tx.Prepare(`
-		INSERT INTO gcode_nodes (
-			id, line_number, motion_type,
-			pose_x, pose_y, pose_z, pose_a, pose_b, pose_c,
-			arc_i, arc_j, arc_k, arc_r,
-			feed_rate, tool_id, spindle_speed, coolant,
-			comment, raw_line, timestamp, chunk_index
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`)
-	if err != nil {
-		tx.Rollback()
-		return nil, err
-	}
-
-	return &BatchInserter{
-		store:     s,
-		tx:        tx,
-		stmt:      stmt,
-		batchSize: batchSize,
-	}, nil
+func (s *SQLiteStore) NewBatchInserter(_ int) (*BatchInserter, error) {
+	return &BatchInserter{store: s}, nil
 }
 
 func (bi *BatchInserter) Insert(node *ast.Node) error {
-	var toolID interface{}
-	var spindleSpeed interface{}
-	var coolant interface{}
-
-	if node.ToolChange != nil {
-		toolID = node.ToolChange.ToolID
-		if node.ToolChange.SpindleSpeed != 0 {
-			spindleSpeed = node.ToolChange.SpindleSpeed
-		}
-		if node.ToolChange.Coolant != "" {
-			coolant = node.ToolChange.Coolant
-		}
-	}
-
-	_, err := bi.stmt.Exec(
-		node.ID,
-		node.LineNumber,
-		node.MotionType.String(),
-		node.Pose.X,
-		node.Pose.Y,
-		node.Pose.Z,
-		node.Pose.A,
-		node.Pose.B,
-		node.Pose.C,
-		node.ArcParams.I,
-		node.ArcParams.J,
-		node.ArcParams.K,
-		node.ArcParams.R,
-		node.FeedRate,
-		toolID,
-		spindleSpeed,
-		coolant,
-		node.Comment,
-		node.RawLine,
-		node.Timestamp.Format(time.RFC3339Nano),
-		node.ChunkIndex,
-	)
-	if err != nil {
-		return err
-	}
-
-	bi.count++
-	return nil
+	return bi.store.AsyncInsert(node)
 }
 
 func (bi *BatchInserter) Flush() error {
-	if bi.stmt != nil {
-		if err := bi.stmt.Close(); err != nil {
-			return err
-		}
-		bi.stmt = nil
-	}
-	if bi.tx != nil {
-		if err := bi.tx.Commit(); err != nil {
-			return err
-		}
-		bi.tx = nil
-	}
 	return nil
 }
 
 func (bi *BatchInserter) Close() error {
-	if bi.stmt != nil {
-		bi.stmt.Close()
-	}
-	if bi.tx != nil {
-		bi.tx.Rollback()
-	}
 	return nil
 }
 
 func (bi *BatchInserter) Count() int {
-	return bi.count
+	st := bi.store.Stats()
+	return int(st.Inserted)
 }
 
 func (s *SQLiteStore) GetNodeCount() (int64, error) {
@@ -352,8 +770,8 @@ func (s *SQLiteStore) GetMotionStats() ([]MotionStats, error) {
 }
 
 type ToolStats struct {
-	ToolID       int
-	ChangeCount  int64
+	ToolID          int
+	ChangeCount     int64
 	AvgSpindleSpeed float64
 }
 
@@ -475,11 +893,20 @@ func scanNode(rows *sql.Rows) (*ast.Node, error) {
 }
 
 func (s *SQLiteStore) SetProgramInfo(key, value string) error {
-	_, err := s.db.Exec(`
-		INSERT INTO program_info (key, value) VALUES (?, ?)
-		ON CONFLICT(key) DO UPDATE SET value = excluded.value
-	`, key, value)
-	return err
+	for retries := 0; retries < 8; retries++ {
+		_, err := s.db.Exec(`
+			INSERT INTO program_info (key, value) VALUES (?, ?)
+			ON CONFLICT(key) DO UPDATE SET value = excluded.value
+		`, key, value)
+		if err == nil {
+			return nil
+		}
+		if !isBusyError(err) {
+			return err
+		}
+		time.Sleep(time.Duration(retries+1) * 50 * time.Millisecond)
+	}
+	return errors.New("SetProgramInfo failed after retries")
 }
 
 func (s *SQLiteStore) GetProgramInfo(key string) (string, error) {

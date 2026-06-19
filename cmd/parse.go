@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sync"
 	"time"
 
 	"cnc-gcode-decompiler/internal/ast"
@@ -15,11 +14,12 @@ import (
 )
 
 var (
-	dbPath      string
-	workers     int
-	chunkSize   int
-	batchSize   int
-	showStats   bool
+	dbPathFlag    string
+	workersFlag   int
+	chunkSizeFlag int
+	batchSizeFlag int
+	showStatsFlag bool
+	ringCapFlag   int
 )
 
 var parseCmd = &cobra.Command{
@@ -27,17 +27,19 @@ var parseCmd = &cobra.Command{
 	Short: "解析 .nc G-Code 文件并存入 SQLite 数据库",
 	Long: `使用并发 Chunk 读取机制解析大型 .nc G-Code 文件，
 提取空间直线插补(G01)、圆弧插补(G02/G03)以及 A/B/C 旋转轴位姿矢量，
-转换为绝对空间坐标的抽象语法树(AST)，并写入内嵌 SQLite 数据库。`,
+转换为绝对空间坐标的抽象语法树(AST)，通过环形缓冲区+单写线程
+聚合事务批量写入内嵌 SQLite 数据库（WAL 模式+BUSY 自动重试）。`,
 	Args: cobra.ExactArgs(1),
 	RunE: runParse,
 }
 
 func init() {
-	parseCmd.Flags().StringVarP(&dbPath, "db", "d", "", "SQLite 数据库文件路径 (默认: 输入文件名+.db)")
-	parseCmd.Flags().IntVarP(&workers, "workers", "w", 0, "并发工作协程数 (默认: CPU 核心数)")
-	parseCmd.Flags().IntVarP(&chunkSize, "chunk-size", "c", 10000, "每个 Chunk 的行数")
-	parseCmd.Flags().IntVarP(&batchSize, "batch-size", "b", 5000, "数据库批量插入大小")
-	parseCmd.Flags().BoolVarP(&showStats, "stats", "s", true, "解析完成后显示统计信息")
+	parseCmd.Flags().StringVarP(&dbPathFlag, "db", "d", "", "SQLite 数据库文件路径 (默认: 输入文件名+.db)")
+	parseCmd.Flags().IntVarP(&workersFlag, "workers", "w", 0, "并发工作协程数 (默认: CPU 核心数)")
+	parseCmd.Flags().IntVarP(&chunkSizeFlag, "chunk-size", "c", 10000, "每个 Chunk 的行数")
+	parseCmd.Flags().IntVarP(&batchSizeFlag, "batch-size", "b", 8192, "事务批量提交大小")
+	parseCmd.Flags().IntVar(&ringCapFlag, "ring-cap", 65536, "写入环形缓冲区容量 (2的幂次)")
+	parseCmd.Flags().BoolVarP(&showStatsFlag, "stats", "s", true, "解析完成后显示统计信息")
 
 	rootCmd.AddCommand(parseCmd)
 }
@@ -49,93 +51,112 @@ func runParse(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("文件不存在: %s", inputFile)
 	}
 
-	if dbPath == "" {
+	db := dbPathFlag
+	if db == "" {
 		ext := filepath.Ext(inputFile)
-		dbPath = inputFile[:len(inputFile)-len(ext)] + ".db"
+		db = inputFile[:len(inputFile)-len(ext)] + ".db"
+	}
+
+	if err := os.Remove(db); err != nil && !os.IsNotExist(err) {
+		fmt.Fprintf(os.Stderr, "警告: 清理旧数据库失败 (将尝试继续): %v\n", err)
+	}
+	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+		os.Remove(db + suffix)
 	}
 
 	fmt.Printf("开始解析文件: %s\n", inputFile)
-	fmt.Printf("输出数据库: %s\n", dbPath)
+	fmt.Printf("输出数据库: %s\n", db)
+	fmt.Printf("写入引擎: 环形缓冲区(%d) + 单写线程 + 批量事务(%d)\n", ringCapFlag, batchSizeFlag)
 	fmt.Println("----------------------------------------")
 
-	p := parser.NewParser().WithChunkSize(chunkSize)
-	if workers > 0 {
-		p.WithWorkers(workers)
+	p := parser.NewParser().WithChunkSize(chunkSizeFlag)
+	if workersFlag > 0 {
+		p.WithWorkers(workersFlag)
 	}
 
-	store, err := storage.NewSQLiteStore(dbPath)
+	store, err := storage.NewSQLiteStoreWithConfig(db, batchSizeFlag, ringCapFlag, 200*time.Millisecond)
 	if err != nil {
 		return fmt.Errorf("创建数据库失败: %w", err)
 	}
-	defer store.Close()
 
-	bi, err := store.NewBatchInserter(batchSize)
-	if err != nil {
-		return fmt.Errorf("创建批量插入器失败: %w", err)
-	}
-	defer bi.Close()
+	nodeChan := make(chan *ast.Node, 32768)
+	done := make(chan struct{})
 
-	nodeChan := make(chan *ast.Node, 10000)
-	var insertWg sync.WaitGroup
-	insertWg.Add(1)
-
-	insertedCount := int64(0)
-	startTime := time.Now()
-
+	var forwardErr error
 	go func() {
-		defer insertWg.Done()
+		defer close(done)
 		for node := range nodeChan {
-			if err := bi.Insert(node); err != nil {
-				fmt.Fprintf(os.Stderr, "插入失败: %v\n", err)
-				continue
-			}
-			insertedCount++
-
-			if insertedCount%50000 == 0 {
-				if err := bi.Flush(); err != nil {
-					fmt.Fprintf(os.Stderr, "刷新失败: %v\n", err)
-					continue
+			if err := store.AsyncInsert(node); err != nil {
+				forwardErr = err
+				for range nodeChan {
 				}
-				newBi, err := store.NewBatchInserter(batchSize)
-				if err != nil {
-					fmt.Fprintf(os.Stderr, "新建批处理失败: %v\n", err)
-					continue
-				}
-				bi.Close()
-				bi = newBi
+				return
 			}
 		}
 	}()
 
-	totalLines, err := p.ParseFile(inputFile, nodeChan)
-	if err != nil {
-		close(nodeChan)
-		return fmt.Errorf("解析失败: %w", err)
-	}
-
+	startTime := time.Now()
+	totalLines, parseErr := p.ParseFile(inputFile, nodeChan)
 	close(nodeChan)
-	insertWg.Wait()
+	<-done
 
-	if err := bi.Flush(); err != nil {
-		return fmt.Errorf("最终刷新失败: %w", err)
+	if parseErr != nil {
+		store.Close()
+		return fmt.Errorf("解析失败: %w", parseErr)
+	}
+	if forwardErr != nil {
+		store.Close()
+		return fmt.Errorf("写入入队失败: %w", forwardErr)
 	}
 
-	store.SetProgramInfo("filename", inputFile)
-	store.SetProgramInfo("total_lines", fmt.Sprintf("%d", totalLines))
-	store.SetProgramInfo("parsed_at", time.Now().Format(time.RFC3339))
+	drainStart := time.Now()
+	wstats, drainErr := store.Drain()
+	drainDur := time.Since(drainStart)
+
+	if drainErr != nil {
+		store.Close()
+		return fmt.Errorf("写入落盘失败: %w", drainErr)
+	}
+
+	infoErr := setProgramInfoSafe(store, inputFile, totalLines)
 
 	elapsed := time.Since(startTime)
-	fmt.Printf("解析完成!\n")
-	fmt.Printf("总行数: %d\n", totalLines)
-	fmt.Printf("写入节点: %d\n", insertedCount)
-	fmt.Printf("耗时: %v\n", elapsed)
-	fmt.Printf("速度: %.2f 行/秒\n", float64(totalLines)/elapsed.Seconds())
+	fmt.Println("解析与写入完成!")
+	fmt.Printf("总行数:     %d\n", totalLines)
+	fmt.Printf("排队节点:   %d\n", wstats.Queued)
+	fmt.Printf("成功写入:   %d\n", wstats.Inserted)
+	fmt.Printf("事务提交:   %d 次 (平均批次 %.1f 条/事务)\n", wstats.Flushed, wstats.AvgBatchSize)
+	fmt.Printf("BUSY重试:   %d 次\n", wstats.BusyRetries)
+	fmt.Printf("峰值队列:   %d 个节点\n", wstats.PeakQueueLen)
+	fmt.Printf("落盘等待:   %v\n", drainDur)
+	fmt.Printf("总耗时:     %v\n", elapsed)
+	fmt.Printf("吞吐速度:   %.2f 行/秒\n", float64(totalLines)/elapsed.Seconds())
 	fmt.Println("----------------------------------------")
 
-	if showStats {
+	if infoErr != nil {
+		fmt.Fprintf(os.Stderr, "警告: 写入程序元信息失败: %v\n", infoErr)
+	}
+
+	if showStatsFlag {
 		printParseStats(store)
 	}
 
+	if err := store.Close(); err != nil {
+		fmt.Fprintf(os.Stderr, "警告: 关闭数据库失败: %v\n", err)
+	}
+	return nil
+}
+
+func setProgramInfoSafe(store *storage.SQLiteStore, inputFile string, totalLines int) error {
+	if err := store.SetProgramInfo("filename", inputFile); err != nil {
+		return err
+	}
+	if err := store.SetProgramInfo("total_lines", fmt.Sprintf("%d", totalLines)); err != nil {
+		return err
+	}
+	if err := store.SetProgramInfo("parsed_at", time.Now().Format(time.RFC3339)); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -152,15 +173,27 @@ func printParseStats(store *storage.SQLiteStore) {
 		return
 	}
 
+	nodeCount, _ := store.GetNodeCount()
+
 	fmt.Println("\n=== 运动类型统计 ===")
+	var total int64
 	for _, ms := range motionStats {
-		fmt.Printf("  %-15s %d\n", ms.Type, ms.Count)
+		total += ms.Count
+		fmt.Printf("  %-15s %-8d", ms.Type, ms.Count)
+		if nodeCount > 0 {
+			fmt.Printf(" (%5.1f%%)", float64(ms.Count)*100.0/float64(nodeCount))
+		}
+		fmt.Println()
 	}
+	fmt.Printf("  %-15s %d\n", "合计:", total)
 
 	fmt.Println("\n=== 刀具使用统计 ===")
 	for _, ts := range toolStats {
 		fmt.Printf("  T%-4d  换刀次数: %-5d  平均转速: %.0f RPM\n",
 			ts.ToolID, ts.ChangeCount, ts.AvgSpindleSpeed)
+	}
+	if len(toolStats) == 0 {
+		fmt.Println("  (无换刀记录)")
 	}
 	fmt.Println()
 }
